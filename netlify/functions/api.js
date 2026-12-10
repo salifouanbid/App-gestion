@@ -9,74 +9,61 @@ const MAX_ADMINS_PER_HOUSEHOLD = 3;
 const WORDS = ['RENARD', 'TIGRE', 'LOUTRE', 'FAUCON', 'ZEBRE', 'LYNX', 'PANDA', 'KOALA', 'IGUANE', 'ORQUE', 'PUMA', 'HERON', 'MARMOTTE', 'CIGOGNE', 'HIBOU'];
 const COLORS = ['#3f6b5e', '#c98a2b', '#6b7fb5', '#b0503f', '#7a6b9e', '#4a8a8a'];
 
-const APPWRITE_ENDPOINT = (process.env.APPWRITE_ENDPOINT || '').replace(/\/$/, '');
-const APPWRITE_PROJECT_ID = process.env.APPWRITE_PROJECT_ID;
-const APPWRITE_API_KEY = process.env.APPWRITE_API_KEY;
-const APPWRITE_DATABASE_ID = process.env.APPWRITE_DATABASE_ID || 'foyer-taches';
-const APPWRITE_COLLECTION_ID = process.env.APPWRITE_COLLECTION_ID || 'foyer-taches';
-let appwriteReady;
+const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/$/, '');
+const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const SUPABASE_TABLE = process.env.SUPABASE_TABLE || 'chores_store';
+// On garde APPWRITE_API_KEY comme secret de signature par défaut afin de ne pas
+// invalider les sessions existantes lors du changement de moteur de stockage.
+const SESSION_SECRET = process.env.SESSION_SECRET || process.env.APPWRITE_API_KEY || SUPABASE_SERVICE_ROLE_KEY;
 
-async function appwriteRequest(path, options = {}) {
-  if (!APPWRITE_ENDPOINT || !APPWRITE_PROJECT_ID || !APPWRITE_API_KEY) throw new Error('APPWRITE_ENDPOINT, APPWRITE_PROJECT_ID et APPWRITE_API_KEY doivent être configurés côté serveur.');
-  const response = await fetch(`${APPWRITE_ENDPOINT}${path}`, {
+async function supabaseRequest(path, options = {}) {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+    throw new Error('SUPABASE_URL et SUPABASE_SERVICE_ROLE_KEY doivent être configurés côté serveur.');
+  }
+  const response = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
     ...options,
-    headers: { 'Content-Type': 'application/json', 'X-Appwrite-Project': APPWRITE_PROJECT_ID, 'X-Appwrite-Key': APPWRITE_API_KEY, ...(options.headers || {}) }
+    headers: {
+      apikey: SUPABASE_SERVICE_ROLE_KEY,
+      Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+      'Content-Type': 'application/json',
+      ...(options.headers || {})
+    }
   });
   const text = await response.text();
   let data = {};
   try { data = text ? JSON.parse(text) : {}; } catch (_) { data = { message: text }; }
-  if (!response.ok) { const error = new Error(data.message || `Appwrite HTTP ${response.status}`); error.status = response.status; throw error; }
+  if (!response.ok) {
+    const error = new Error(data.message || `Supabase HTTP ${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
   return data;
 }
 
-async function ensureAppwrite() {
-  if (appwriteReady) return appwriteReady;
-  appwriteReady = (async () => {
-    try { await appwriteRequest(`/databases/${APPWRITE_DATABASE_ID}`); } catch (error) {
-      if (error.status !== 404) throw error;
-      await appwriteRequest('/databases', { method: 'POST', body: JSON.stringify({ databaseId: APPWRITE_DATABASE_ID, name: 'Tâches ménagères', enabled: true }) });
-    }
-    try { await appwriteRequest(`/databases/${APPWRITE_DATABASE_ID}/collections/${APPWRITE_COLLECTION_ID}`); } catch (error) {
-      if (error.status !== 404) throw error;
-      await appwriteRequest(`/databases/${APPWRITE_DATABASE_ID}/collections`, { method: 'POST', body: JSON.stringify({ collectionId: APPWRITE_COLLECTION_ID, name: 'Données de l’application', documentSecurity: false, enabled: true }) });
-    }
-    try { await appwriteRequest(`/databases/${APPWRITE_DATABASE_ID}/collections/${APPWRITE_COLLECTION_ID}/attributes/data`); } catch (error) {
-      if (error.status !== 404) throw error;
-      await appwriteRequest(`/databases/${APPWRITE_DATABASE_ID}/collections/${APPWRITE_COLLECTION_ID}/attributes/string`, { method: 'POST', body: JSON.stringify({ key: 'data', size: 1000000, required: true }) });
-      for (let i = 0; i < 20; i++) { await new Promise(resolve => setTimeout(resolve, 250)); try { const a = await appwriteRequest(`/databases/${APPWRITE_DATABASE_ID}/collections/${APPWRITE_COLLECTION_ID}/attributes/data`); if (a.status === 'available') break; } catch (_) {} }
-    }
-  })();
-  try { await appwriteReady; } catch (error) { appwriteReady = null; throw error; }
-}
-
-function documentId(key) {
-  if (key.startsWith('household:')) return `h_${crypto.createHash('sha256').update(key.slice(10)).digest('hex').slice(0, 34)}`;
-  return key === 'households-index' ? key : key.replace(/:/g, '_');
-}
+function encoded(value) { return encodeURIComponent(String(value)); }
 
 async function getData(key) {
-  await ensureAppwrite();
-  const ids = [documentId(key)];
-  if (key.startsWith('household:')) ids.push(`household_${key.slice(10)}`);
-  for (const id of ids) {
-    try {
-      const doc = await appwriteRequest(`/databases/${APPWRITE_DATABASE_ID}/collections/${APPWRITE_COLLECTION_ID}/documents/${encodeURIComponent(id)}`);
-      const raw = doc.data && Object.prototype.hasOwnProperty.call(doc.data, 'data') ? doc.data.data : doc.data;
-      if (raw === null || raw === undefined || raw === '') return null;
-      return typeof raw === 'string' ? JSON.parse(raw) : raw;
-    } catch (error) { if (error.status !== 404) throw error; }
-  }
-  return null;
+  const rows = await supabaseRequest(`${SUPABASE_TABLE}?key=eq.${encoded(key)}&select=key,data&limit=1`, { method: 'GET' });
+  if (!Array.isArray(rows) || !rows.length) return null;
+  const raw = rows[0].data;
+  return typeof raw === 'string' ? JSON.parse(raw) : raw;
 }
 
 async function setData(key, value) {
-  await ensureAppwrite();
-  const id = documentId(key);
-  const data = JSON.stringify(value);
-  try { await appwriteRequest(`/databases/${APPWRITE_DATABASE_ID}/collections/${APPWRITE_COLLECTION_ID}/documents/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify({ data: { data } }) }); }
-  catch (error) { if (error.status !== 404) throw error; await appwriteRequest(`/databases/${APPWRITE_DATABASE_ID}/collections/${APPWRITE_COLLECTION_ID}/documents`, { method: 'POST', body: JSON.stringify({ documentId: id, data: { data } }) }); }
+  await supabaseRequest(SUPABASE_TABLE, {
+    method: 'POST',
+    headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+    body: JSON.stringify({ key, data: value, updated_at: new Date().toISOString() })
+  });
 }
-async function deleteData(key) { await ensureAppwrite(); try { await appwriteRequest(`/databases/${APPWRITE_DATABASE_ID}/collections/${APPWRITE_COLLECTION_ID}/documents/${encodeURIComponent(documentId(key))}`, { method: 'DELETE' }); } catch (error) { if (error.status !== 404) throw error; } }
+
+async function deleteData(key) {
+  await supabaseRequest(`${SUPABASE_TABLE}?key=eq.${encoded(key)}`, {
+    method: 'DELETE',
+    headers: { Prefer: 'return=minimal' }
+  });
+}
+
 function json(status, data) { return { statusCode: status, headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type, Authorization', 'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS' }, body: JSON.stringify(data) }; }
 function uid() { return crypto.randomUUID(); }
 function genCode() { return `${WORDS[Math.floor(Math.random() * WORDS.length)]}-${1000 + Math.floor(Math.random() * 9000)}`; }
@@ -107,8 +94,8 @@ async function saveHousehold(h) { normalizeHousehold(h); h.updatedAt = new Date(
 async function getIndex() { return (await getData('households-index')) || []; }
 async function saveIndex(idx) { await setData('households-index', idx); }
 
-async function createSession(payload) { const encoded = Buffer.from(JSON.stringify({ ...payload, createdAt: Date.now() })).toString('base64url'); const signature = crypto.createHmac('sha256', APPWRITE_API_KEY).update(encoded).digest('base64url'); return `${encoded}.${signature}`; }
-async function getSession(token) { if (!token || !APPWRITE_API_KEY) return null; const [encoded, signature] = String(token).split('.'); if (!encoded || !signature) return null; const expected = crypto.createHmac('sha256', APPWRITE_API_KEY).update(encoded).digest('base64url'); const a = Buffer.from(signature), b = Buffer.from(expected); if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null; try { return JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')); } catch (_) { return null; } }
+async function createSession(payload) { const encoded = Buffer.from(JSON.stringify({ ...payload, createdAt: Date.now() })).toString('base64url'); const signature = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url'); return `${encoded}.${signature}`; }
+async function getSession(token) { if (!token || !SESSION_SECRET) return null; const [encoded, signature] = String(token).split('.'); if (!encoded || !signature) return null; const expected = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url'); const a = Buffer.from(signature), b = Buffer.from(expected); if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null; try { return JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')); } catch (_) { return null; } }
 function publicHousehold(h) { return { code: h.code, name: h.name, createdAt: h.createdAt, buildings: h.buildings, admins: h.admins.map(a => ({ id: a.id, name: a.name, buildingId: a.buildingId || '' })), persons: h.persons, tasks: h.tasks, history: h.history, weeklyRotation: h.weeklyRotation }; }
 function canValidateTask(h, session, task) { const admin = h.admins.find(a => a.id === session?.adminId); return !!admin && (!admin.buildingId || admin.buildingId === task.buildingId); }
 function isoWeek(date = new Date()) { const d = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())); const day = d.getUTCDay() || 7; d.setUTCDate(d.getUTCDate() + 4 - day); const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1)); return `${d.getUTCFullYear()}-W${String(Math.ceil((((d - yearStart) / 86400000) + 1) / 7)).padStart(2, '0')}`; }
